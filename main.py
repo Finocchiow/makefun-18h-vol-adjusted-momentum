@@ -70,6 +70,7 @@ class Strategy:
         self.fills = 0            # non-flatten fills seen
         self.peak_equity = None
         self.tail_stopped = False
+        self.tail_stop_seq = None
         self.reentry_done = False
         self.pending_targets = None   # targets awaiting the top-up batch
         self.insurance_active = False
@@ -118,18 +119,17 @@ class Strategy:
         return sorted(metrics, key=lambda s: (-metrics[s][2], order[s]))
 
     def targets_for(self, metrics):
-        ranking = self.ranked(metrics)
-        breadth = sum(1 for sym in metrics if metrics[sym][0] > 0)
+        # Top-N positive: rank only assets with r18 > 0, then take N.
+        ranking = [sym for sym in self.ranked(metrics)
+                   if metrics[sym][0] > 0]
+        breadth = len(ranking)
         targets = {}
         if breadth >= 6:
-            picks = [(sym, FULL_WEIGHT) for sym in ranking[:4]
-                     if metrics[sym][0] > 0]
+            picks = [(sym, FULL_WEIGHT) for sym in ranking[:4]]
         elif breadth == 5:
-            picks = [(sym, FULL_WEIGHT) for sym in ranking[:3]
-                     if metrics[sym][0] > 0]
+            picks = [(sym, FULL_WEIGHT) for sym in ranking[:3]]
         else:
-            picks = [(sym, FULL_WEIGHT) for sym in ranking[:2]
-                     if metrics[sym][0] > 0]
+            picks = [(sym, FULL_WEIGHT) for sym in ranking[:2]]
             if len(ranking) >= 3 and metrics[ranking[2]][0] >= THIRD_MIN_R18:
                 picks.append((ranking[2], THIRD_WEIGHT))
         for sym, weight in picks:
@@ -198,7 +198,7 @@ class Strategy:
                                "notional_quote_units": amount,
                                "max_slippage_bps": BUY_SLIPPAGE_BPS})
                 cash -= amount
-        return orders[:16]
+        return orders[:state.hello["caps"]["max_orders_per_bar"]]
 
     def sell_everything(self, state):
         orders = []
@@ -208,7 +208,7 @@ class Strategy:
                 orders.append({"side": "sell", "symbol": sym,
                                "qty": held.qty,
                                "max_slippage_bps": SELL_SLIPPAGE_BPS})
-        return orders[:16]
+        return orders[:state.hello["caps"]["max_orders_per_bar"]]
 
     # -- main callback -------------------------------------------------
     def on_batch(self, state, batch):
@@ -224,6 +224,7 @@ class Strategy:
                 and state.equity <= self.peak_equity * (1.0 - TAIL_DRAWDOWN)
                 and state.positions):
             self.tail_stopped = True
+            self.tail_stop_seq = seq
             self.pending_targets = None
             self.insurance_active = False
             self.insurance_held = []
@@ -243,7 +244,16 @@ class Strategy:
         )
 
         if self.tail_stopped:
-            if is_rebalance and not self.reentry_done:
+            # Retry liquidation until flat (rejected sells included),
+            # except on the single re-entry rebalance below.
+            next_rebalance = None
+            if self.tail_stop_seq is not None:
+                cand = LOOKBACK
+                while cand <= LAST_REBALANCE and cand <= self.tail_stop_seq:
+                    cand += REBALANCE_EVERY
+                if cand <= LAST_REBALANCE:
+                    next_rebalance = cand
+            if is_rebalance and seq == next_rebalance and not self.reentry_done:
                 metrics = self.metrics(seq)
                 if metrics:
                     top = self.ranked(metrics)[0]
@@ -254,64 +264,72 @@ class Strategy:
                         targets = {top: REENTRY_WEIGHT}
                         orders = self.rebalance_orders(
                             state, targets, first_batch=True)
-                        if orders:
-                            self.pending_targets = targets
+                        self.pending_targets = targets
                         return orders
+                # The one re-entry chance is spent; stay in cash.
+                self.reentry_done = True
+                return self.sell_everything(state)
+            if state.positions:
+                return self.sell_everything(state)
             return []
 
-        # Trade insurance fallback rotation.
+        # Trade insurance fallback rotation, merged with (never
+        # replacing) the same-seq momentum rebalance.
         if seq == INSURANCE_SEQ and self.fills < INSURANCE_MIN_FILLS:
             self.insurance_active = True
         if self.insurance_active and self.fills >= INSURANCE_TARGET_FILLS:
             self.insurance_active = False
-        if self.insurance_active:
-            if seq in INSURANCE_SELL_SEQS and self.insurance_held:
-                orders = []
-                for sym in self.insurance_held:
-                    held = state.positions.get(sym)
-                    if held and held.qty > 0:
-                        orders.append({"side": "sell", "symbol": sym,
-                                       "qty": held.qty,
-                                       "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                self.insurance_held = []
-                if orders:
-                    return orders[:16]
-            if seq in INSURANCE_BUY_SEQS:
-                metrics = self.metrics(seq)
-                if metrics:
-                    # Least-negative return first, then lowest volatility.
-                    order = {sym: i for i, sym in enumerate(self.symbol_order)}
-                    picks = sorted(
-                        metrics,
-                        key=lambda s: (-metrics[s][0], metrics[s][1], order[s]),
-                    )[:2]
-                    orders = []
-                    cash = state.cash
-                    for sym in picks:
-                        amount = min(int(INSURANCE_WEIGHT * state.equity),
-                                     cash, state.weight_room(sym))
-                        if amount >= MIN_NOTIONAL:
-                            orders.append(
-                                {"side": "buy", "symbol": sym,
-                                 "notional_quote_units": amount,
-                                 "max_slippage_bps": BUY_SLIPPAGE_BPS})
-                            cash -= amount
-                            if sym not in self.insurance_held:
-                                self.insurance_held.append(sym)
-                    if orders:
-                        return orders[:16]
+        insurance_orders = []
+        if self.insurance_active and seq in INSURANCE_BUY_SEQS:
+            metrics = self.metrics(seq)
+            if metrics:
+                order = {sym: i for i, sym in enumerate(self.symbol_order)}
+                picks = sorted(
+                    metrics,
+                    key=lambda s: (-metrics[s][0], metrics[s][1], order[s]),
+                )[:2]
+                cash = state.cash
+                for sym in picks:
+                    amount = min(int(INSURANCE_WEIGHT * state.equity),
+                                 cash, state.weight_room(sym))
+                    if amount >= MIN_NOTIONAL:
+                        insurance_orders.append(
+                            {"side": "buy", "symbol": sym,
+                             "notional_quote_units": amount,
+                             "max_slippage_bps": BUY_SLIPPAGE_BPS})
+                        cash -= amount
+                        if sym not in self.insurance_held:
+                            self.insurance_held.append(sym)
+        if seq in INSURANCE_SELL_SEQS:
+            # Insurance holdings that are not momentum targets are sold
+            # by the rebalance itself; clear the marker either way.
+            self.insurance_held = []
 
         if is_rebalance:
             metrics = self.metrics(seq)
             if not metrics:
-                return []
+                return insurance_orders
             targets = self.targets_for(metrics)
             orders = self.rebalance_orders(state, targets, first_batch=True)
-            if orders:
-                self.pending_targets = targets
-            return orders
-        return []
-
+            self.pending_targets = targets
+            ordered = {o["symbol"] for o in orders}
+            # Add insurance buys only where the rebalance has no order
+            # for that symbol, and only with cash the rebalance buys
+            # did not already claim.
+            claimed = sum(o["notional_quote_units"] for o in orders
+                          if o["side"] == "buy")
+            cash_left = state.cash - claimed
+            for order in insurance_orders:
+                if order["symbol"] in ordered:
+                    continue
+                amount = min(order["notional_quote_units"], cash_left)
+                if amount >= MIN_NOTIONAL:
+                    order = dict(order, notional_quote_units=amount)
+                    orders.append(order)
+                    cash_left -= amount
+            cap = state.hello["caps"]["max_orders_per_bar"]
+            return orders[:cap]
+        return insurance_orders
 
 _strategy = Strategy()
 
